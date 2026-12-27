@@ -1117,6 +1117,85 @@ function createProceduralTextures(THREE, maxAnisotropy = 4, hd = true) {
   };
 }
 
+// Mobile input uses independent pointer IDs for movement and camera look.
+// No global touch interception: navigation and native scrolling in overlays remain available.
+function TouchMovePad({ vectorRef }) {
+  const padRef = useRef(null);
+  const knobRef = useRef(null);
+  const pointerId = useRef(null);
+  const center = useRef({ x: 0, y: 0 });
+  const reset = () => {
+    const id = pointerId.current;
+    pointerId.current = null;
+    vectorRef.current.x = 0;
+    vectorRef.current.y = 0;
+    if (knobRef.current) knobRef.current.style.transform = 'translate3d(0,0,0)';
+    if (id !== null && padRef.current?.hasPointerCapture?.(id)) {
+      try { padRef.current.releasePointerCapture(id); } catch {}
+    }
+  };
+  const update = (e) => {
+    const dx = e.clientX - center.current.x, dy = e.clientY - center.current.y;
+    const distance = Math.hypot(dx, dy), radius = 37;
+    const magnitude = Math.min(1, distance / radius);
+    // A small dead zone avoids involuntary drift from tiny thumb motions.
+    const strength = magnitude <= .12 ? 0 : (magnitude - .12) / .88;
+    const unitX = distance > 0 ? dx / distance : 0;
+    const unitY = distance > 0 ? dy / distance : 0;
+    vectorRef.current.x = unitX * strength;
+    vectorRef.current.y = unitY * strength;
+    if (knobRef.current) knobRef.current.style.transform =
+      `translate3d(${unitX * Math.min(distance, radius)}px,${unitY * Math.min(distance, radius)}px,0)`;
+  };
+  useEffect(() => {
+    const move = e => {
+      if (e.pointerId !== pointerId.current) return;
+      if (e.cancelable) e.preventDefault();
+      update(e);
+    };
+    const end = e => { if (e.pointerId === pointerId.current) reset(); };
+    const hidden = () => { if (document.hidden) reset(); };
+    // Capture phase + pointer capture keeps control even when a thumb leaves the pad.
+    window.addEventListener('pointermove', move, {capture:true, passive:false});
+    window.addEventListener('pointerup', end, true);
+    window.addEventListener('pointercancel', end, true);
+    window.addEventListener('blur', reset);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointerup', end, true);
+      window.removeEventListener('pointercancel', end, true);
+      window.removeEventListener('blur', reset);
+      document.removeEventListener('visibilitychange', hidden);
+      reset();
+    };
+  }, []);
+  return (
+    <div className="stt-touch-controls" data-testid="mobile-roam-controls">
+      <div ref={padRef} className="stt-joystick" role="group" aria-label="Movement joystick"
+        onPointerDown={e => {
+          if (pointerId.current !== null || (e.pointerType === 'mouse' && e.button !== 0)) return;
+          e.preventDefault(); e.stopPropagation();
+          pointerId.current = e.pointerId;
+          const rect = e.currentTarget.getBoundingClientRect();
+          center.current = { x: rect.left + rect.width/2, y: rect.top + rect.height/2 };
+          try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+          update(e);
+        }}
+        onLostPointerCapture={e => { if (e.pointerId === pointerId.current) reset(); }}
+        onContextMenu={e => e.preventDefault()}>
+        <span className="stt-joystick-mark stt-joystick-up">▲</span>
+        <span className="stt-joystick-mark stt-joystick-left">◀</span>
+        <span className="stt-joystick-mark stt-joystick-right">▶</span>
+        <span className="stt-joystick-mark stt-joystick-down">▼</span>
+        <span className="stt-joystick-center"><span ref={knobRef} className="stt-joystick-knob" /></span>
+      </div>
+      <span className="stt-joystick-label">MOVE</span>
+      <div className="stt-look-hint" aria-hidden="true">Drag screen<br/>to look around</div>
+    </div>
+  );
+}
+
 function Cafe3DCanvas({
   themeKey,
   showIntro,
@@ -1150,6 +1229,7 @@ function Cafe3DCanvas({
 
   const sceneRefs = useRef({});
   const moveKeys = useRef(new Set());
+  const touchMove = useRef({x:0,y:0});
   const setMoveKey = (key, down) => down ? moveKeys.current.add(key) : moveKeys.current.delete(key);
   const callbacks = useRef({ onSelectNote, onSelectStation });
   callbacks.current = { onSelectNote, onSelectStation };
@@ -1191,24 +1271,27 @@ function Cafe3DCanvas({
     if (!threeReady || !mountRef.current || webglError) return;
     const container = mountRef.current;
 
+    const mobile = window.matchMedia('(pointer: coarse)').matches || container.clientWidth < 768;
     let renderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
+      renderer = new THREE.WebGLRenderer({ antialias: !mobile, alpha: false, powerPreference: 'high-performance' });
     } catch (e) {
       setWebglError(true);
       return;
     }
 
-    const mobile = window.matchMedia('(pointer: coarse)').matches || container.clientWidth < 768;
     // Render desktop at supersampled HD resolution, with a pixel budget for 4K displays.
     const getDpr = (w, h) => Math.min(
-      Math.max(window.devicePixelRatio || 1, mobile ? 1.25 : 1.75),
-      mobile ? 1.65 : 2.25,
-      Math.sqrt((mobile ? 2200000 : 6800000) / Math.max(1,w*h))
+      Math.max(window.devicePixelRatio || 1, mobile ? 1 : 1.75),
+      mobile ? 1.35 : 2.25,
+      Math.sqrt((mobile ? 1250000 : 6800000) / Math.max(1,w*h))
     );
     const dpr = getDpr(container.clientWidth || innerWidth, container.clientHeight || innerHeight);
     renderer.domElement.style.touchAction = 'none';
-    renderer.domElement.setAttribute('aria-label', 'Interactive 3D café. Drag to look, scroll to walk, or use W A S D and the movement buttons.');
+    renderer.domElement.style.overscrollBehavior = 'none';
+    renderer.domElement.style.userSelect = 'none';
+    renderer.domElement.style.webkitUserSelect = 'none';
+    renderer.domElement.setAttribute('aria-label', 'Interactive 3D café. Use the joystick to move and swipe the scene to look around. Desktop: WASD, scroll, or movement buttons.');
     renderer.domElement.setAttribute('role', 'img');
     renderer.domElement.tabIndex = 0;
     renderer.setPixelRatio(dpr);
@@ -1250,8 +1333,8 @@ function Cafe3DCanvas({
     centerSpot.position.set(0, 5.8, 0.8);
     centerSpot.target.position.set(0, 1.0, 0.6);
     centerSpot.castShadow = true;
-    centerSpot.shadow.mapSize.width = mobile ? 768 : 2048;
-    centerSpot.shadow.mapSize.height = mobile ? 768 : 2048;
+    centerSpot.shadow.mapSize.width = mobile ? 512 : 2048;
+    centerSpot.shadow.mapSize.height = mobile ? 512 : 2048;
     centerSpot.shadow.bias = -0.0005;
     scene.add(centerSpot);
     scene.add(centerSpot.target);
@@ -1850,6 +1933,8 @@ function Cafe3DCanvas({
     let isDragging = false;
     let dragDistance = 0;
     let activePointer = null;
+    let lastTouchEnd = -Infinity;
+    let startedInIntro = true;
     let prevPointer = { x: 0, y: 0 };
     let yawOffset = 0;
     let pitchOffset = 0;
@@ -1867,8 +1952,13 @@ function Cafe3DCanvas({
       return true;
     };
     const walk = (dx,dz) => {
-      if (canWalk(roamPosition.x+dx, roamPosition.z)) roamPosition.x += dx;
-      if (canWalk(roamPosition.x, roamPosition.z+dz)) roamPosition.z += dz;
+      // Substeps prevent tunneling through collision boundaries on a slower phone.
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx,dz) / .12));
+      const sx = dx/steps, sz = dz/steps;
+      for (let i=0; i<steps; i++) {
+        if (canWalk(roamPosition.x+sx, roamPosition.z)) roamPosition.x += sx;
+        if (canWalk(roamPosition.x, roamPosition.z+sz)) roamPosition.z += sz;
+      }
     };
     const onWheel = (e) => {
       if (!stateRef.current.freeExplore || stateRef.current.showIntro || stateRef.current.overlayOpen) return;
@@ -1883,7 +1973,10 @@ function Cafe3DCanvas({
           /INPUT|TEXTAREA|SELECT/.test(e.target?.tagName || '') || e.target?.isContentEditable) return;
       e.preventDefault(); moveKeys.current.add(key);
     };
-    const clearKeys = () => moveKeys.current.clear();
+    const clearKeys = () => {
+      moveKeys.current.clear();
+      touchMove.current.x = 0; touchMove.current.y = 0;
+    };
 
     const getPointer = (e) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -1898,12 +1991,18 @@ function Cafe3DCanvas({
     };
 
     const onPointerDown = (e) => {
-      if (stateRef.current.showIntro || stateRef.current.overlayOpen || !e.isPrimary) return;
-      renderer.domElement.focus({preventScroll:true});
+      if (stateRef.current.showIntro || stateRef.current.overlayOpen || activePointer !== null ||
+          (e.pointerType === 'mouse' && e.button !== 0)) return;
+      // The second finger is not "primary" on iOS if the first is on the joystick.
+      // It must still be able to rotate the camera independently.
+      if (e.pointerType === 'touch') {
+        if (e.cancelable) e.preventDefault();
+        setHoveredNoteId(null); setHoveredStation(null);
+      } else renderer.domElement.focus({preventScroll:true});
       isDragging = true;
       dragDistance = 0;
       activePointer = e.pointerId;
-      renderer.domElement.setPointerCapture?.(e.pointerId);
+      try { renderer.domElement.setPointerCapture?.(e.pointerId); } catch {}
       const p = getPointer(e);
       prevPointer = { x: p.rawX, y: p.rawY };
     };
@@ -1919,8 +2018,9 @@ function Cafe3DCanvas({
         const dy = p.rawY - prevPointer.y;
         dragDistance += Math.hypot(dx, dy);
         if (stateRef.current.freeExplore) {
-          roamYaw -= dx * .004;
-          roamPitch = Math.max(-1.05, Math.min(1.05, roamPitch - dy * .0035));
+          const touch = e.pointerType === 'touch';
+          roamYaw -= dx * (touch ? .007 : .004);
+          roamPitch = Math.max(-1.20, Math.min(1.20, roamPitch - dy * (touch ? .0055 : .0035)));
         } else {
           yawOffset = Math.max(-0.5, Math.min(0.5, yawOffset - dx * 0.0025));
           pitchOffset = Math.max(-0.2, Math.min(0.2, pitchOffset - dy * 0.002));
@@ -1928,6 +2028,7 @@ function Cafe3DCanvas({
         prevPointer = { x: p.rawX, y: p.rawY };
         return;
       }
+      if (e.pointerType === 'touch' || (activePointer !== null && e.pointerId !== activePointer)) return;
       pointer.set(p.x, p.y);
       raycaster.setFromCamera(pointer, camera);
 
@@ -1961,20 +2062,35 @@ function Cafe3DCanvas({
       }
     };
 
-    const onPointerUp = (e) => {
+    const finishPointer = (e, cancelled = false) => {
       if (activePointer !== e.pointerId) return;
+      const touch = e.pointerType === 'touch';
+      const moved = Math.hypot(touchMove.current.x, touchMove.current.y) > .05;
+      const isTap = !cancelled && dragDistance <= 8 && !moved;
       isDragging = false;
       activePointer = null;
+      if (touch) {
+        lastTouchEnd = performance.now();
+        // Native click is not reliable for second touch pointers.
+        if (isTap) onSceneTap(e);
+      }
     };
-    const onPointerCancel = (e) => {
+    const onPointerUp = e => finishPointer(e);
+    const onPointerCancel = e => finishPointer(e, true);
+    const onLostCapture = e => finishPointer(e, true);
+    const onBlur = () => {
+      clearKeys();
+      isDragging = false;
+      activePointer = null;
       dragDistance = 100;
-      onPointerUp(e);
+      wheelImpulse = 0;
     };
+    const onVisibilityChange = () => { if (document.hidden) onBlur(); };
     const onPointerLeave = () => {
       if (!isDragging) { setHoveredNoteId(null); setHoveredStation(null); }
     };
 
-    const onClick = (e) => {
+    const onSceneTap = (e) => {
       if (stateRef.current.showIntro || stateRef.current.overlayOpen || dragDistance > 8) return;
       const p = getPointer(e);
       pointer.set(p.x, p.y);
@@ -2001,16 +2117,22 @@ function Cafe3DCanvas({
       }
     };
 
+    const onClick = e => {
+      if (e.pointerType === 'touch' || performance.now() - lastTouchEnd < 700) return;
+      onSceneTap(e);
+    };
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
     renderer.domElement.addEventListener('pointercancel', onPointerCancel);
+    renderer.domElement.addEventListener('lostpointercapture', onLostCapture);
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
     renderer.domElement.addEventListener('click', onClick);
     renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('keydown', onKey);
     window.addEventListener('keyup', onKey);
-    window.addEventListener('blur', clearKeys);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const onResize = () => {
       if (!container) return;
@@ -2034,7 +2156,7 @@ function Cafe3DCanvas({
       rafId = requestAnimationFrame(animate);
       if (stateRef.current.paused || document.hidden) return;
 
-      const dt = Math.min(clock.getDelta(), 0.05);
+      const dt = Math.min(clock.getDelta(), mobile ? .1 : .05);
       const elapsed = clock.elapsedTime;
       const motionMult = stateRef.current.reducedMotion ? 0 : 1.0;
 
@@ -2066,24 +2188,37 @@ function Cafe3DCanvas({
             // Enter walking mode from an accessible spot, never from inside furniture.
             const x = Math.max(-6.0,Math.min(6.0,camera.position.x));
             const z = Math.max(-5.0,Math.min(6.3,camera.position.z));
-            if (canWalk(x,z)) roamPosition.set(x,1.72,z);
-            else roamPosition.set(0,1.72,5.85);
-            camera.getWorldDirection(roamDirection);
-            roamYaw = Math.atan2(-roamDirection.x,-roamDirection.z);
-            roamPitch = Math.max(-.55,Math.min(.55,Math.asin(roamDirection.y)));
+            if (mobile && startedInIntro) {
+              // Begin at the entrance-facing aisle, not beside the animated intro cup.
+              roamPosition.set(0,1.72,5.85);
+              roamYaw = 0; roamPitch = 0;
+              camera.position.copy(roamPosition);
+            } else {
+              if (canWalk(x,z)) roamPosition.set(x,1.72,z);
+              else roamPosition.set(0,1.72,5.85);
+              camera.getWorldDirection(roamDirection);
+              roamYaw = Math.atan2(-roamDirection.x,-roamDirection.z);
+              roamPitch = Math.max(-.55,Math.min(.55,Math.asin(roamDirection.y)));
+            }
+            startedInIntro = false;
             wasExploring = true;
           }
           fwd.set(-Math.sin(roamYaw),0,-Math.cos(roamYaw));
           const keys = moveKeys.current;
-          const forward = (keys.has('w') || keys.has('arrowup') ? 1 : 0) - (keys.has('s') || keys.has('arrowdown') ? 1 : 0);
-          const side = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
-          const norm = Math.hypot(forward,side) || 1;
-          const stride = 2.75 * dt;
+          const forward = (keys.has('w') || keys.has('arrowup') ? 1 : 0) - (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - touchMove.current.y;
+          const side = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0) + touchMove.current.x;
+          const norm = Math.max(1, Math.hypot(forward,side));
+          const stride = (mobile ? 3.35 : 2.75) * dt;
           const wheelStep = wheelImpulse * Math.min(1, dt*9);
           wheelImpulse -= wheelStep;
           walk(fwd.x*(forward/norm*stride+wheelStep) + Math.cos(roamYaw)*side/norm*stride,
                fwd.z*(forward/norm*stride+wheelStep) - Math.sin(roamYaw)*side/norm*stride);
           targetPos.copy(roamPosition);
+          if (import.meta.env.DEV) {
+            renderer.domElement.dataset.roamX = roamPosition.x.toFixed(3);
+            renderer.domElement.dataset.roamZ = roamPosition.z.toFixed(3);
+            renderer.domElement.dataset.roamYaw = roamYaw.toFixed(3);
+          }
           lookTarget.set(roamPosition.x - Math.sin(roamYaw)*Math.cos(roamPitch)*5,
             roamPosition.y + Math.sin(roamPitch)*5,
             roamPosition.z - Math.cos(roamYaw)*Math.cos(roamPitch)*5);
@@ -2112,9 +2247,16 @@ function Cafe3DCanvas({
           );
           lookTarget.set(preset.target[0], preset.target[1], preset.target[2]);
         }
-        camera.position.lerp(targetPos, stateRef.current.reducedMotion ? 1 : 1 - Math.exp(-4.7 * dt));
-        currentLook.lerp(lookTarget, stateRef.current.reducedMotion ? 1 : 1 - Math.exp(-5.3 * dt));
-        camera.lookAt(currentLook);
+        if (mobile && stateRef.current.freeExplore) {
+          // A first-person turn shouldn't lag behind a swipe or drift as the player walks.
+          camera.position.lerp(targetPos, stateRef.current.reducedMotion ? 1 : 1 - Math.exp(-16 * dt));
+          currentLook.copy(lookTarget).sub(roamPosition).add(camera.position);
+          camera.lookAt(currentLook);
+        } else {
+          camera.position.lerp(targetPos, stateRef.current.reducedMotion ? 1 : 1 - Math.exp(-4.7 * dt));
+          currentLook.lerp(lookTarget, stateRef.current.reducedMotion ? 1 : 1 - Math.exp(-5.3 * dt));
+          camera.lookAt(currentLook);
+        }
       }
 
       // Animate Steam
@@ -2204,12 +2346,14 @@ function Cafe3DCanvas({
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
+      renderer.domElement.removeEventListener('lostpointercapture', onLostCapture);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('click', onClick);
       renderer.domElement.removeEventListener('wheel', onWheel);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onKey);
-      window.removeEventListener('blur', clearKeys);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('resize', onResize);
       const disposed = new Set();
       const dispose = resource => {
@@ -2230,6 +2374,13 @@ function Cafe3DCanvas({
       sceneRefs.current = {};
     };
   }, [threeReady, webglError]);
+
+  useEffect(() => {
+    if (overlayOpen || paused || !freeExplore || showIntro) {
+      moveKeys.current.clear();
+      touchMove.current.x = 0; touchMove.current.y = 0;
+    }
+  }, [overlayOpen, paused, freeExplore, showIntro]);
 
   // Dynamically update 3D Environment, Lighting, Materials & Weather on Theme Switch
   useEffect(() => {
@@ -2450,8 +2601,10 @@ function Cafe3DCanvas({
   return (
     <div className="fixed inset-0 z-0 overflow-hidden">
       <div ref={mountRef} className="h-full w-full" />
-      {freeExplore && !showIntro && !overlayOpen && (
-        <div className="fixed bottom-[90px] left-4 z-20 flex flex-col gap-2 rounded-2xl border border-white/15 bg-black/70 p-3 text-white shadow-xl backdrop-blur-md lg:bottom-20">
+      {freeExplore && !showIntro && !overlayOpen && !paused && (
+        <>
+        <TouchMovePad vectorRef={touchMove} />
+        <div className="stt-desktop-move fixed bottom-[90px] left-4 z-20 flex flex-col gap-2 rounded-2xl border border-white/15 bg-black/70 p-3 text-white shadow-xl backdrop-blur-md lg:bottom-20">
           <div className="text-[11px] font-semibold text-amber-200">Explore the café</div>
           <div className="hidden text-[11px] text-white/75 sm:block">Drag to look · Scroll to walk · WASD</div>
           <div className="grid w-[114px] grid-cols-3 gap-1">
@@ -2464,8 +2617,8 @@ function Cafe3DCanvas({
                 style={{touchAction:'none'}}>{{w:'↑',a:'←',s:'↓',d:'→'}[key]}</button>
             ) : <div key={i} />)}
           </div>
-          <div className="text-[10px] text-white/70 sm:hidden">Drag to look · Hold arrows to walk</div>
         </div>
+        </>
       )}
 
       {/* Hover Station / Reading Note Tooltip */}
@@ -4014,6 +4167,35 @@ export default function App() {
         .stt-anim-shake { animation: sttShake 0.6s ease-in-out infinite; }
         .stt-reaction-burst { animation: sttBurst 0.65s ease-out forwards; }
         button, input, textarea, select { touch-action: manipulation; }
+        .stt-touch-controls { display: none; }
+        @media (pointer:coarse), (max-width:767px) {
+          .stt-desktop-move { display:none !important; }
+          .stt-touch-controls { display:flex; flex-direction:column; align-items:center;
+            position:fixed; z-index:20; left: max(14px, env(safe-area-inset-left)); bottom:calc(68px + env(safe-area-inset-bottom, 0px));
+            pointer-events:none; user-select:none; -webkit-user-select:none; }
+          .stt-joystick { position:relative; width:116px; height:116px; border-radius:50%;
+            background:radial-gradient(circle, rgba(28,19,30,.60) 42%, rgba(32,23,36,.76) 72%, rgba(230,185,118,.2) 100%);
+            border:1px solid rgba(241,201,146,.58); box-shadow:0 6px 25px rgba(0,0,0,.4), inset 0 0 0 6px rgba(255,255,255,.035);
+            touch-action:none; overscroll-behavior:none; pointer-events:auto; -webkit-touch-callout:none; }
+          .stt-joystick-center { position:absolute; inset:0; display:grid; place-items:center; pointer-events:none; }
+          .stt-joystick-knob { display:block; width:44px; height:44px; border-radius:50%;
+            background:linear-gradient(145deg,#f5d6a2,#b67b50); border:1px solid rgba(255,255,255,.55);
+            box-shadow:0 4px 14px rgba(0,0,0,.5); will-change:transform; }
+          .stt-joystick-mark { position:absolute; color:rgba(255,232,193,.58); font-size:11px; line-height:1; pointer-events:none; }
+          .stt-joystick-up { top:10px; left:50%; transform:translateX(-50%); }
+          .stt-joystick-down { bottom:10px; left:50%; transform:translateX(-50%); }
+          .stt-joystick-left { left:10px; top:50%; transform:translateY(-50%); }
+          .stt-joystick-right { right:10px; top:50%; transform:translateY(-50%); }
+          .stt-joystick-label { margin-top:5px; font-size:10px; letter-spacing:.15em; color:#ffe2b7; text-shadow:0 1px 5px #000; }
+          .stt-look-hint { position:fixed; right:max(16px, env(safe-area-inset-right)); bottom:calc(90px + env(safe-area-inset-bottom,0px));
+            color:rgba(255,232,193,.78); font-size:11px; line-height:1.35; text-align:right;
+            text-shadow:0 1px 8px #000; pointer-events:none; }
+        }
+        @media (pointer:coarse) and (max-height:480px) {
+          .stt-joystick { width:95px; height:95px; }
+          .stt-touch-controls { bottom:calc(58px + env(safe-area-inset-bottom,0px)); }
+          .stt-look-hint { bottom:calc(73px + env(safe-area-inset-bottom,0px)); }
+        }
         button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
           outline: 2px solid #e6b778; outline-offset: 3px;
         }
