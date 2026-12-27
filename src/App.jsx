@@ -10,11 +10,11 @@ import {
   Music, FileText, CheckCircle, XCircle, Filter, ArrowUp, Maximize2, Minimize2
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import {
-  getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
-  onSnapshot, runTransaction
-} from 'firebase/firestore';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, updateDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import { productionFirebaseConfig, postRef as livePostRef, commentRef, liveQuery,
+  commentsQuery, hydrateReactions, normalizeComments, publishPost, publishComment,
+  reportContent, toggleLiveReaction, voteLive } from './liveBackend.js';
 
 // ============================================================================
 // 1. SAFE FIREBASE INITIALIZATION (WITH LOCAL DEMO MODE FALLBACK)
@@ -23,7 +23,6 @@ let firebaseApp = null;
 let firebaseAuth = null;
 let firebaseDb = null;
 let isFirebaseConfigured = false;
-const appId = typeof __app_id !== 'undefined' ? __app_id : (import.meta.env?.VITE_FIREBASE_APP_ID || 'spill-the-tea-app');
 const envConfig = {
   apiKey: import.meta.env?.VITE_FIREBASE_API_KEY,
   authDomain: import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN,
@@ -33,7 +32,7 @@ const envConfig = {
 
 try {
   const supplied = typeof __firebase_config !== 'undefined' && __firebase_config
-    ? __firebase_config : envConfig;
+    ? __firebase_config : (envConfig.apiKey ? envConfig : (import.meta.env.PROD ? productionFirebaseConfig : null));
   if (supplied) {
     const parsedConfig = typeof supplied === 'string' ? JSON.parse(supplied) : supplied;
     if (parsedConfig && parsedConfig.apiKey) {
@@ -2861,7 +2860,7 @@ function CommentSection({
                 className="flex-1 rounded-lg border border-white/20 bg-black/40 px-2.5 py-1.5 text-xs text-white"
               />
               <button
-                onClick={() => { onEditComment(post.id, c.id, editText); setEditingId(null); }}
+                onClick={async () => { if (await onEditComment(post.id, c.id, editText)) setEditingId(null); }}
                 className="rounded-lg bg-pink-500 px-3 py-1 text-xs font-semibold text-white"
               >
                 Save
@@ -3138,6 +3137,11 @@ function ComposerModal({
       setLifetimeHours(editingPost.lifetimeHours || 24);
       setStickerId(editingPost.stickerId || null);
       setImageData(editingPost.imageData || null);
+      setIncludePoll(Boolean(editingPost.poll));
+      setPollType(editingPost.poll?.type || POLL_TYPES[0]);
+      setPollQuestion(editingPost.poll?.question || '');
+      setPollOptions(editingPost.poll?.options || ['Yes','No']);
+      setShowBeforeVote(Boolean(editingPost.poll?.showBeforeVote));
     } else if (initialPrompt) {
       setText(`"${initialPrompt}"\n\n`);
     } else {
@@ -3163,8 +3167,8 @@ function ComposerModal({
       setImageError('Only JPG, PNG, WebP, or GIF images are allowed.');
       return;
     }
-    if (file.size > 500 * 1024) {
-      setImageError('Image must be under 500 KB.');
+    if (file.size > (isFirebaseConfigured ? 100 : 500) * 1024) {
+      setImageError(isFirebaseConfigured ? 'Live images must be under 100 KB.' : 'Image must be under 500 KB.');
       return;
     }
     const reader = new FileReader();
@@ -3183,10 +3187,10 @@ function ComposerModal({
       text: text.trim().slice(0, 1000),
       category,
       mood,
-      lifetimeHours,
+      lifetimeHours: (isFirebaseConfigured && editingPost) ? editingPost.lifetimeHours : lifetimeHours,
       stickerId,
       imageData,
-      poll: includePoll && pollQuestion.trim()
+      poll: (isFirebaseConfigured && editingPost) ? editingPost.poll : includePoll && pollQuestion.trim()
         ? {
             type: pollType,
             question: pollQuestion.trim(),
@@ -3326,7 +3330,7 @@ function ComposerModal({
                     {LIFETIMES.map((l) => (
                       <button
                         key={l.hours}
-                        onClick={() => setLifetimeHours(l.hours)}
+                        disabled={isFirebaseConfigured && !!editingPost} onClick={() => setLifetimeHours(l.hours)}
                         className={`rounded-lg border py-2 text-xs font-semibold transition ${
                           lifetimeHours === l.hours
                             ? 'border-pink-400 bg-pink-500/25 text-white'
@@ -3373,7 +3377,7 @@ function ComposerModal({
                   <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
                 </label>
                 <button
-                  onClick={() => setIncludePoll(!includePoll)}
+                  disabled={isFirebaseConfigured && !!editingPost} onClick={() => setIncludePoll(!includePoll)}
                   className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs transition ${
                     includePoll
                       ? 'border-amber-400 bg-amber-400/20 text-amber-200'
@@ -3406,8 +3410,9 @@ function ComposerModal({
               )}
 
               {/* Poll Builder */}
+              {isFirebaseConfigured && editingPost && <p className="text-[11px] text-amber-200/80">Poll options and expiry cannot change once published.</p>}
               {includePoll && (
-                <div className="space-y-2.5 rounded-xl border border-amber-400/25 bg-black/30 p-3.5">
+                <fieldset disabled={isFirebaseConfigured && !!editingPost} className="space-y-2.5 rounded-xl border border-amber-400/25 bg-black/30 p-3.5">
                   <select
                     value={pollType}
                     onChange={(e) => setPollType(e.target.value)}
@@ -3461,7 +3466,7 @@ function ComposerModal({
                       Show results before voting
                     </label>
                   </div>
-                </div>
+                </fieldset>
               )}
 
               {/* Drafts Quick List */}
@@ -3546,6 +3551,7 @@ export default function App() {
 
   // Auth & Anonymous Profile
   const [user, setUser] = useState(null);
+  const [liveStatus, setLiveStatus] = useState('connecting');
   const [profile, setProfile] = useLocalState("profile", () => ({
     nickname: generateNickname(),
     avatarColor: AVATAR_COLORS[0],
@@ -3628,7 +3634,7 @@ export default function App() {
 
   const theme = THEMES[themeKey] || THEMES.midnight;
   const userId = user?.uid || 'local-demo-user';
-  const postRef = id => doc(firebaseDb, 'artifacts', appId, 'public', 'data', 'confessions', id);
+  const postRef = id => livePostRef(firebaseDb, id);
   const dailyPrompt = DAILY_PROMPTS[new Date().getDate() % DAILY_PROMPTS.length];
 
   const showToast = useCallback((msg) => {
@@ -3667,46 +3673,75 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // Firebase Auth (RULE 3: Auth FIRST before any Firestore queries)
+  // Wait for persisted anonymous identity before subscribing.
   useEffect(() => {
     if (!isFirebaseConfigured || !firebaseAuth) {
       setUser({ uid: 'local-demo-user', isAnonymous: true });
       return;
     }
-    const initAuth = async () => {
-      try {
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(firebaseAuth, __initial_auth_token);
-        } else {
-          await signInAnonymously(firebaseAuth);
-        }
-      } catch (err) {
-        console.warn('Authentication failed:', err);
-        showToast('Live sign-in failed. Check Firebase configuration.');
+    let signingIn = false;
+    const unsub = onAuthStateChanged(firebaseAuth, (u) => {
+      setUser(u);
+      if (!u && !signingIn) {
+        signingIn = true;
+        signInAnonymously(firebaseAuth).catch(err => {
+          console.warn('Authentication failed:', err);
+          setLiveStatus('error');
+          showToast('Live sign-in failed. Reload to try again.');
+        }).finally(() => { signingIn = false; });
       }
-    };
-    initAuth();
-    const unsub = onAuthStateChanged(firebaseAuth, (u) => setUser(u));
-    return () => unsub();
-  }, []);
+    });
+    return unsub;
+  }, [showToast]);
 
-  // Firebase Real-Time Subscription (RULE 1 & RULE 2: Strict paths, no compound queries)
+  // Keep the feed real-time and only request active, bounded collections.
+  // Refresh the expiry cutoff before it reaches server time.
   useEffect(() => {
     if (!isFirebaseConfigured || !firebaseDb || !user) return;
-    const postsCol = collection(firebaseDb, 'artifacts', appId, 'public', 'data', 'confessions');
-    const unsub = onSnapshot(
-      postsCol,
-      (snap) => {
-        const current = Date.now();
-        const loaded = snap.docs
-          .map((d) => ({ id: d.id, ...d.data() }))
-          .filter((p) => p.expiresAt > current && !p.removed);
-        loaded.sort((a, b) => b.createdAt - a.createdAt);
-        setPosts(loaded);
-      },
-      (err) => { console.warn('Firestore snapshot error:', err); showToast('Could not load live confessions.'); }
-    );
-    return () => unsub();
+    let stopped = false, feedUnsub = null;
+    const commentListeners = new Map(), commentCache = new Map();
+    let rawPosts = [];
+    function renderFeed() {
+      if (stopped) return;
+      setPosts(rawPosts.filter(p => p.expiresAt > Date.now()).map(p => ({
+        ...hydrateReactions(p), comments: commentCache.get(p.id) || []
+      })).sort((a,b) => b.createdAt-a.createdAt));
+    }
+    function syncComments() {
+      const currentIds = new Set(rawPosts.map(p => p.id));
+      for (const [id, unsubscribe] of commentListeners) {
+        if (!currentIds.has(id)) { unsubscribe(); commentListeners.delete(id); commentCache.delete(id); }
+      }
+      for (const p of rawPosts) {
+        if (commentListeners.has(p.id)) continue;
+        const unsub = onSnapshot(commentsQuery(firebaseDb, p.id), (snap) => {
+          if (stopped) return;
+          commentCache.set(p.id, normalizeComments(snap.docs.map(d => ({...d.data(), id:d.id}))));
+          renderFeed();
+        }, err => { console.warn('Comment subscription:', err); commentListeners.delete(p.id); });
+        commentListeners.set(p.id, unsub);
+      }
+    }
+    function subscribe() {
+      feedUnsub?.();
+      feedUnsub = onSnapshot(liveQuery(firebaseDb), {includeMetadataChanges:true}, snap => {
+        if (stopped) return;
+        setLiveStatus(snap.metadata.fromCache ? 'offline' : 'live');
+        rawPosts = snap.docs.map(d => ({...d.data(), id:d.id}));
+        syncComments(); renderFeed();
+      }, err => { console.warn('Live feed error:', err); setLiveStatus('error'); });
+    }
+    subscribe();
+    const refresh = setInterval(subscribe, 60000);
+    const online = () => subscribe();
+    window.addEventListener('online', online);
+    return () => {
+      stopped = true;
+      clearInterval(refresh);
+      window.removeEventListener('online', online);
+      feedUnsub?.();
+      for (const unsub of commentListeners.values()) unsub();
+    };
   }, [user]);
 
   // Station & View Synchronization
@@ -3754,41 +3789,38 @@ export default function App() {
     else if (stationId === 'lounge') setActiveView('rooms');
   };
 
-  // Read-modify-write transactions prevent concurrent clients overwriting whole maps.
-  // Server-side authorization is still required; client checks are UX safeguards.
-  const mutatePost = async (postId, transform) => {
-    if (!isFirebaseConfigured) {
-      setPosts(prev => prev.map(p => p.id === postId ? transform(p) : p));
-      return true;
-    }
-    if (!user || !firebaseDb) { showToast('Please wait for live sign-in.'); return false; }
+  // Demo mutations stay local; cloud actions use isolated, authorized fields/docs.
+  const mutatePost = (postId, transform) => {
+    setPosts(prev => prev.map(p => p.id === postId ? transform(p) : p));
+    return true;
+  };
+  const liveAction = async (action, success) => {
+    if (!user || liveStatus !== 'live') { showToast('Live connection unavailable. Please reconnect.'); return false; }
     try {
-      await runTransaction(firebaseDb, async transaction => {
-        const ref = postRef(postId);
-        const snapshot = await transaction.get(ref);
-        if (!snapshot.exists()) throw new Error('Confession no longer exists.');
-        const previous = { ...snapshot.data(), id: snapshot.id };
-        if (previous.expiresAt <= Date.now()) throw new Error('Confession expired.');
-        const next = transform(previous);
-        if (next === previous) return;
-        const { id, ...data } = next;
-        transaction.set(ref, data);
-      });
+      await action();
+      if (success) showToast(success);
       return true;
     } catch (error) {
-      console.warn('Live update failed:', error);
-      showToast('Your change was not saved. Please try again.');
+      console.warn('Live action failed:', error);
+      showToast(error.code === 'permission-denied' ? 'Not allowed, expired, or posting too quickly. Try again in 10 seconds.' : 'Your change was not saved. Please try again.');
       return false;
     }
   };
 
   const handlePublish = async (payload, editId = null) => {
-    if (isFirebaseConfigured && !user) { showToast('Please wait for live sign-in.'); return false; }
+    if (isFirebaseConfigured && (!user || liveStatus !== 'live')) { showToast('Please wait for the live connection.'); return false; }
     if (!payload.text?.trim()) return false;
+    if (payload.poll && (payload.poll.options.length < 2 || payload.poll.options.some(o => o.length > 100) || payload.poll.question.length > 200)) {
+      showToast('Polls need 2–4 options (100 characters each) and a question up to 200 characters.'); return false;
+    }
     const ts = Date.now();
     if (editId) {
       const current = posts.find(p => p.id === editId);
       if (!current || current.authorId !== userId) { showToast('You can only edit your own note.'); return false; }
+      if (isFirebaseConfigured) {
+        const { text, category, mood, stickerId, imageData } = payload;
+        return liveAction(() => updateDoc(postRef(editId), { text, category, mood, stickerId, imageData }), 'Confession updated.');
+      }
       const updated = await mutatePost(editId, p => p.authorId !== userId ? p : ({
         ...p, ...payload,
         // Existing votes remain attached when options have not changed.
@@ -3809,15 +3841,14 @@ export default function App() {
     };
     try {
       if (isFirebaseConfigured) {
-        const { id, ...docData } = newPost;
-        await addDoc(collection(firebaseDb, 'artifacts', appId, 'public', 'data', 'confessions'), docData);
+        await publishPost(firebaseDb, user.uid, newPost);
       } else setPosts(prev => [newPost, ...prev]);
       setRateLimitSeconds(10);
       showToast('Your note has been pinned to the Confession Wall!');
       return true;
     } catch (error) {
       console.warn('Publish failed:', error);
-      showToast('Your note was not published. Please try again.');
+      showToast(error.code === 'permission-denied' ? 'Posting too quickly or invalid content. Wait 10 seconds and try again.' : 'Your note was not published. Please try again.');
       return false;
     }
   };
@@ -3836,9 +3867,12 @@ export default function App() {
     } catch (error) { console.warn(error); showToast('Could not delete the note.'); }
   };
 
-  const handleReact = (postId, reactionId) => mutatePost(postId, p => toggleReaction(p, reactionId, userId));
+  const handleReact = (postId, reactionId) => isFirebaseConfigured
+    ? liveAction(() => toggleLiveReaction(firebaseDb, postRef(postId), userId, reactionId))
+    : mutatePost(postId, p => toggleReaction(p, reactionId, userId));
 
   const handleVote = async (postId, optionIdx) => {
+    if (isFirebaseConfigured) return liveAction(() => voteLive(firebaseDb, postId, userId, optionIdx), 'Poll updated.');
     const saved = await mutatePost(postId, p => {
       if (!p.poll || p.poll.votes?.[userId] !== undefined || !Number.isInteger(optionIdx) ||
           optionIdx < 0 || optionIdx >= p.poll.options.length) return p;
@@ -3854,15 +3888,20 @@ export default function App() {
       parentId: parentId || null, stickerId: stickerId || null, createdAt: Date.now(),
       reactions: {}, userReactions: {}
     };
+    if (isFirebaseConfigured) return liveAction(() => publishComment(firebaseDb, userId, postId, newComment));
     return mutatePost(postId, p => ({...p, comments: [...(p.comments || []), newComment]}));
   };
 
-  const handleEditComment = (postId, commentId, newText) => mutatePost(postId, p => ({
+  const handleEditComment = (postId, commentId, newText) => isFirebaseConfigured
+    ? liveAction(() => updateDoc(commentRef(firebaseDb, postId, commentId), { text: newText.trim().slice(0,1000) }))
+    : mutatePost(postId, p => ({
     ...p, comments: (p.comments || []).map(c => c.id === commentId && c.authorId === userId && newText.trim()
       ? { ...c, text: newText.trim().slice(0, 1000) } : c)
   }));
 
-  const handleDeleteComment = (postId, commentId) => mutatePost(postId, p => {
+  const handleDeleteComment = (postId, commentId) => isFirebaseConfigured
+    ? liveAction(() => deleteDoc(commentRef(firebaseDb, postId, commentId)))
+    : mutatePost(postId, p => {
     const comments = p.comments || [];
     const target = comments.find(c => c.id === commentId);
     if (!target || (isFirebaseConfigured && target.authorId !== userId)) return p;
@@ -3871,7 +3910,9 @@ export default function App() {
       c.parentId === commentId ? { ...c, parentId: null } : c) };
   });
 
-  const handleReactComment = (postId, commentId, rKey) => mutatePost(postId, p => ({
+  const handleReactComment = (postId, commentId, rKey) => isFirebaseConfigured
+    ? liveAction(() => toggleLiveReaction(firebaseDb, commentRef(firebaseDb, postId, commentId), userId, rKey))
+    : mutatePost(postId, p => ({
     ...p, comments: (p.comments || []).map(c => c.id === commentId ? toggleReaction(c, rKey, userId) : c)
   }));
 
@@ -4024,7 +4065,7 @@ export default function App() {
                     SPILL THE TEA
                   </h1>
                   <span className="text-[10px] text-amber-200/80">
-                    {isFirebaseConfigured ? 'Live Café' : 'Local Demo Mode'}
+                    {isFirebaseConfigured ? (liveStatus === 'live' ? 'Live Café · Connected' : liveStatus === 'error' ? 'Live Café · Connection error' : liveStatus === 'offline' ? 'Live Café · Offline' : 'Connecting to Live Café…') : 'Local Demo Mode'}
                   </span>
                 </div>
               </button>
@@ -4190,6 +4231,12 @@ export default function App() {
                   </div>
                 )}
 
+                {isFirebaseConfigured && (
+                  <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-[11px] text-white/80">
+                    <span>{liveStatus === 'live' ? 'Shared live feed • Posts are visible to other visitors. Do not share personal information.' : 'Connecting to the shared café. Posting is unavailable until connected.'}</span>
+                    <button onClick={() => setShowGuidelines(true)} className="shrink-0 underline">Privacy</button>
+                  </div>
+                )}
                 {/* VIEW: FEED & POLLS */}
                 {(activeView === 'feed' || activeView === 'polls') && (
                   <>
@@ -4642,12 +4689,12 @@ export default function App() {
 
                     {/* Moderation Queue & Data Controls */}
                     <div className="flex flex-wrap gap-2 border-t border-white/10 pt-4">
-                      <button
+                      {!isFirebaseConfigured && <button
                         onClick={() => setShowModQueue(true)}
                         className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/10"
                       >
-                        <Shield className="h-4 w-4 text-amber-300" /> Moderator Queue ({reports.length})
-                      </button>
+                        <Shield className="h-4 w-4 text-amber-300" /> Demo Moderator Queue ({reports.length})
+                      </button>}
                       <button
                         onClick={() => setShowGuidelines(true)}
                         className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/10"
@@ -4962,10 +5009,15 @@ export default function App() {
                 Cancel
               </button>
               <button
-                onClick={() => {
-                  setReports((r) => [{ id: `rep-${Date.now()}`, ...reportTarget, reason: reportReason, status: 'pending' }, ...r]);
+                onClick={async () => {
+                  if (isFirebaseConfigured) {
+                    const ok = await liveAction(() => reportContent(firebaseDb, userId, reportTarget, reportReason), 'Report sent privately to the administrator.');
+                    if (!ok) return;
+                  } else {
+                    setReports((r) => [{ id: `rep-${Date.now()}`, ...reportTarget, reason: reportReason, status: 'pending' }, ...r]);
+                    showToast('Saved to local demo review queue.');
+                  }
                   setReportTarget(null);
-                  showToast('Submitted to Moderator Review Queue.');
                 }}
                 className="rounded-xl bg-pink-500 px-4 py-2 text-xs font-bold text-white"
               >
@@ -5034,10 +5086,10 @@ export default function App() {
               <strong>1. Keep it Anonymous &amp; Safe:</strong> Never share personal identifying information (phone numbers, addresses, private handles), harassment, threats, or nonconsensual content.
             </p>
             <p className="mb-2">
-              <strong>2. Disappearing Confessions:</strong> Notes automatically expire after 1, 6, 12, or 24 hours and are removed from public feeds, the 3D wall, and bookmarks. Flagged items under moderation review may be temporarily retained for safety review.
+              <strong>2. Disappearing Confessions:</strong> Notes are hidden from shared feeds around their selected expiry (1, 6, 12 or 24 hours). Expired notes and their comments cannot be read through the live app, but may be retained in the administrator’s database; this is not guaranteed automatic deletion.
             </p>
             <p>
-              <strong>3. What We Store:</strong> Only your anonymous session ID, generated nickname, drink badge, and active content. You can delete your active posts and session data anytime in My Tea.
+              <strong>3. What We Store:</strong> The live feed shares your pseudonymous Firebase user ID, nickname, drink badge and posted content with other signed-in visitors. No real name or email is required. Do not post private information. You can delete your own active posts and comments; local preferences can be cleared in My Tea. Reports are visible only to the project administrator.
             </p>
           </div>
         </div>

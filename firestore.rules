@@ -1,0 +1,109 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function mine(uid) { return signedIn() && uid == request.auth.uid; }
+    function active(post) { return post.expiresAt > request.time.toMillis(); }
+    function short(s, max) { return s is string && s.size() <= max; }
+    function nonempty(s, max) { return short(s,max) && s.size() > 0 && s.matches('(?s).*[^\\s].*'); }
+    function recent(ms) { return ms is int && ms >= request.time.toMillis() - 120000 && ms <= request.time.toMillis() + 30000; }
+    function idOk(id) { return id is string && id.size() <= 80 && id.matches('[a-zA-Z0-9_-]+'); }
+    function reactionOk(v) { return v in ['spill','listen','cry','laugh','dead','love','shock','hot','mind','hug','drama','wholesome']; }
+    function ownReaction(old, next) {
+      return next is map && next.size() <= 250 &&
+         next.diff(old).affectedKeys().hasOnly([request.auth.uid]) &&
+         (!(request.auth.uid in next) || reactionOk(next[request.auth.uid]));
+    }
+    function gatePath() { return /databases/$(database)/documents/teaLiveRateLimitsV1/$(request.auth.uid); }
+    function gate(key) {
+      return signedIn() && getAfter(gatePath()).data.at == request.time && getAfter(gatePath()).data.key == key;
+    }
+    function postPath(id) { return /databases/$(database)/documents/teaLivePostsV1/$(id); }
+    function activeParent(id) { return active(get(postPath(id)).data); }
+    function sticker(s) { return s == null || (short(s, 12) && s.matches('[a-z][a-z][0-9]+')); }
+    function image(v) {
+      return v == null || (short(v, 137000) &&
+        v.matches('data:image/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+'));
+    }
+    function poll(p) {
+      return p == null || (p is map && p.keys().hasOnly(['type','question','options','showBeforeVote','votes'])
+        && p.type in ['Yes or No','Multiple Choice','Would You Rather','Rate This Situation','Agree or Disagree','Who Is Wrong?','Relationship Dilemma','Community Debate']
+        && nonempty(p.question, 200) && p.options is list && p.options.size() >= 2 && p.options.size() <= 4
+        && nonempty(p.options[0],100) && nonempty(p.options[1],100)
+        && (p.options.size() < 3 || nonempty(p.options[2],100))
+        && (p.options.size() < 4 || nonempty(p.options[3],100))
+        && p.showBeforeVote is bool && p.votes is map && p.votes.size() == 0);
+    }
+    function noteFields(p) {
+      return nonempty(p.text,1000)
+        && p.category in ['Confessions','Secrets','Funny stories','Relationship experiences','Unpopular opinions','Questions','University stories','Workplace experiences','Random thoughts','Advice requests','Personal achievements','Everyday drama']
+        && p.mood in ['spilling','chaotic','reflective','wholesome','dramatic','venting']
+        && sticker(p.stickerId) && image(p.imageData);
+    }
+    function newPost(p) {
+      return p.keys().hasOnly(['authorId','authorName','authorColor','authorDrink','roomId','text','category','mood','lifetimeHours','stickerId','imageData','poll','createdAt','expiresAt','userReactions'])
+        && mine(p.authorId) && nonempty(p.authorName,64)
+        && short(p.authorColor,7) && p.authorColor.matches('#[0-9a-fA-F]{6}')
+        && nonempty(p.authorDrink,48)
+        && p.roomId in ['relationship','university','workplace','midnight','funny','unpopular','friendship','wholesome','chaos','advice','gaming','abroad']
+        && noteFields(p) && p.lifetimeHours in [1,6,12,24]
+        && recent(p.createdAt) && p.expiresAt == p.createdAt + p.lifetimeHours * 3600000
+        && p.userReactions is map && p.userReactions.size() == 0 && poll(p.poll);
+    }
+    function ownVote(old, next) {
+      return old is map && next is map && next.diff(old).affectedKeys().hasOnly(['votes'])
+        && !(request.auth.uid in old.votes) && next.votes is map && next.votes.size() <= 250
+        && next.votes.diff(old.votes).affectedKeys().hasOnly([request.auth.uid])
+        && next.votes[request.auth.uid] is int && next.votes[request.auth.uid] >= 0
+        && next.votes[request.auth.uid] < old.options.size();
+    }
+    match /teaLiveRateLimitsV1/{uid} {
+      allow get: if mine(uid);
+      function validGate() {
+        return mine(uid) && request.resource.data.keys().hasOnly(['key','at'])
+          && nonempty(request.resource.data.key, 180) && request.resource.data.at == request.time;
+      }
+      allow create: if validGate();
+      allow update: if validGate() && request.time >= resource.data.at + duration.value(10,'s');
+    }
+    match /teaLivePostsV1/{postId} {
+      allow get: if signedIn() && active(resource.data);
+      allow list: if signedIn() && request.query.limit <= 50 && active(resource.data);
+      allow create: if signedIn() && idOk(postId) && newPost(request.resource.data) && gate('p:' + postId);
+      allow update: if signedIn() && active(resource.data) && (
+        (mine(resource.data.authorId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text','category','mood','stickerId','imageData']) && noteFields(request.resource.data)) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userReactions']) && ownReaction(resource.data.userReactions,request.resource.data.userReactions)) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll']) && ownVote(resource.data.poll,request.resource.data.poll))
+      );
+      allow delete: if mine(resource.data.authorId);
+      match /comments/{commentId} {
+        function validComment(c) {
+          return c.keys().hasOnly(['authorId','text','parentId','stickerId','createdAt','userReactions'])
+            && mine(c.authorId) && short(c.text,1000) && sticker(c.stickerId)
+            && (nonempty(c.text,1000) || c.stickerId != null)
+            && recent(c.createdAt) && c.userReactions is map && c.userReactions.size() == 0
+            && (c.parentId == null || (idOk(c.parentId) && exists(/databases/$(database)/documents/teaLivePostsV1/$(postId)/comments/$(c.parentId))));
+        }
+        allow get: if signedIn() && activeParent(postId);
+        allow list: if signedIn() && request.query.limit <= 80 && activeParent(postId);
+        allow create: if signedIn() && idOk(commentId) && activeParent(postId) && validComment(request.resource.data)
+          && gate('c:' + postId + ':' + commentId);
+        allow update: if signedIn() && activeParent(postId) && (
+          (mine(resource.data.authorId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text']) && nonempty(request.resource.data.text,1000)) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userReactions']) && ownReaction(resource.data.userReactions,request.resource.data.userReactions))
+        );
+        allow delete: if mine(resource.data.authorId);
+      }
+    }
+    match /teaLiveReportsV1/{reportId} {
+      allow create: if signedIn() && idOk(reportId) && request.resource.data.keys().hasOnly(['reporterId','postId','commentId','reason','at'])
+        && mine(request.resource.data.reporterId) && idOk(request.resource.data.postId)
+        && (request.resource.data.commentId == null || (idOk(request.resource.data.commentId)
+          && exists(/databases/$(database)/documents/teaLivePostsV1/$(request.resource.data.postId)/comments/$(request.resource.data.commentId))))
+        && request.resource.data.reason in ['Harassment or hate speech','Personal identifying information (doxxing)','Spam or self-promotion','Threats or nonconsensual content']
+        && request.resource.data.at == request.time && activeParent(request.resource.data.postId) && gate('r:' + reportId);
+    }
+    // Existing legacy collections stay inaccessible. No default permissive rule.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
